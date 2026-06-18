@@ -1,0 +1,611 @@
+import os, time, hmac, hashlib, json, requests, numpy as np
+from urllib.parse import urlencode
+from telegram import Update, ReplyKeyboardMarkup
+from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes, MessageHandler, filters
+
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+BASE = "https://fapi.binance.com"
+
+KEYS_FILE = "binance_keys.json"
+PENDING_FILE = "pending_trade.json"
+SETTINGS_FILE = "settings.json"
+
+WATCHLIST = [
+    "BTCUSDT","ETHUSDT","BNBUSDT","SOLUSDT","XRPUSDT","DOGEUSDT","ADAUSDT","TRXUSDT","AVAXUSDT","LINKUSDT",
+    "DOTUSDT","LTCUSDT","BCHUSDT","NEARUSDT","UNIUSDT","APTUSDT","ICPUSDT","ETCUSDT","FILUSDT","ATOMUSDT",
+    "HBARUSDT","VETUSDT","ARBUSDT","OPUSDT","INJUSDT","SUIUSDT","TIAUSDT","SEIUSDT","ALGOUSDT","AAVEUSDT",
+    "GRTUSDT","MKRUSDT","RUNEUSDT","EGLDUSDT","SANDUSDT","MANAUSDT","AXSUSDT","THETAUSDT","CHZUSDT","CRVUSDT",
+    "LDOUSDT","SNXUSDT","KAVAUSDT","ZILUSDT","1INCHUSDT","ENJUSDT","WOOUSDT","IMXUSDT","MASKUSDT","ENSUSDT",
+    "LRCUSDT","YFIUSDT","BALUSDT","SUSHIUSDT","PEPEUSDT","WIFUSDT","BONKUSDT","FLOKIUSDT","SHIBUSDT","ORDIUSDT",
+    "JUPUSDT","PYTHUSDT","JTOUSDT","WLDUSDT","ARKMUSDT","STRKUSDT","ALTUSDT","PIXELUSDT","MANTAUSDT","BLURUSDT",
+    "CFXUSDT","MINAUSDT","ROSEUSDT","KSMUSDT","ZECUSDT","DASHUSDT","IOTAUSDT","QTUMUSDT","ONTUSDT","ICXUSDT",
+    "STXUSDT","ARUSDT","GMTUSDT","SSVUSDT","HOOKUSDT","MAGICUSDT","RNDRUSDT","FETUSDT","OCEANUSDT","GALAUSDT"
+]
+
+INTERVALS = ["15m", "30m", "1h"]
+LIMIT = 150
+
+def load_json(file, default):
+    try:
+        with open(file, "r") as f:
+            return json.load(f)
+    except:
+        return default
+
+def save_json(file, data):
+    with open(file, "w") as f:
+        json.dump(data, f, indent=2)
+
+def uid(update):
+    return str(update.effective_user.id)
+
+def get_settings(user):
+    data = load_json(SETTINGS_FILE, {})
+    if user not in data:
+        data[user] = {
+            "amount": 2,
+            "leverage": 10,
+            "auto": False,
+            "max_trades": 3
+        }
+        save_json(SETTINGS_FILE, data)
+    return data[user]
+
+def save_settings(user, s):
+    data = load_json(SETTINGS_FILE, {})
+    data[user] = s
+    save_json(SETTINGS_FILE, data)
+
+def get_keys(user):
+    return load_json(KEYS_FILE, {}).get(user)
+
+def sign_params(secret, params):
+    q = urlencode(params)
+    sig = hmac.new(secret.encode(), q.encode(), hashlib.sha256).hexdigest()
+    return q + "&signature=" + sig
+
+def binance_request(user, method, endpoint, params=None):
+    keys = get_keys(user)
+    if not keys:
+        raise Exception("Binance not connected. Use /connect_binance API_KEY API_SECRET")
+
+    params = params or {}
+    params["timestamp"] = int(time.time() * 1000)
+    params["recvWindow"] = 5000
+
+    query = sign_params(keys["secret"], params)
+    headers = {"X-MBX-APIKEY": keys["key"]}
+    url = BASE + endpoint + "?" + query
+
+    if method == "GET":
+        r = requests.get(url, headers=headers, timeout=15)
+    elif method == "POST":
+        r = requests.post(url, headers=headers, timeout=15)
+    elif method == "DELETE":
+        r = requests.delete(url, headers=headers, timeout=15)
+    else:
+        raise Exception("Invalid method")
+
+    data = r.json()
+    if isinstance(data, dict) and data.get("code") and data.get("code") < 0:
+        raise Exception(data.get("msg"))
+    return data
+
+def klines(symbol, interval):
+    r = requests.get(
+        "https://api.binance.com/api/v3/klines",
+        params={"symbol": symbol, "interval": interval, "limit": LIMIT},
+        timeout=15
+    )
+    data = r.json()
+    closes = np.array([float(x[4]) for x in data])
+    highs = np.array([float(x[2]) for x in data])
+    lows = np.array([float(x[3]) for x in data])
+    vols = np.array([float(x[5]) for x in data])
+    return closes, highs, lows, vols
+
+def ema(v, p):
+    k = 2 / (p + 1)
+    out = [v[0]]
+    for x in v[1:]:
+        out.append(x * k + out[-1] * (1 - k))
+    return np.array(out)
+
+def rsi(v, p=14):
+    d = np.diff(v)
+    gains = np.where(d > 0, d, 0)
+    losses = np.where(d < 0, -d, 0)
+    ag = np.mean(gains[-p:])
+    al = np.mean(losses[-p:])
+    if al == 0:
+        return 100
+    rs = ag / al
+    return 100 - (100 / (1 + rs))
+
+def atr(h, l, c, p=14):
+    trs = []
+    for i in range(1, len(c)):
+        trs.append(max(h[i] - l[i], abs(h[i] - c[i-1]), abs(l[i] - c[i-1])))
+    return float(np.mean(trs[-p:]))
+
+def bias(symbol, interval):
+    c, h, l, v = klines(symbol, interval)
+    price = float(c[-1])
+    e20 = ema(c, 20)[-1]
+    e50 = ema(c, 50)[-1]
+    e100 = ema(c, 100)[-1]
+    rv = rsi(c)
+    av = atr(h, l, c)
+    vol_ratio = float(v[-1] / np.mean(v[-20:]))
+
+    if e20 > e50 > e100 and price > e20:
+        b = "LONG"
+    elif e20 < e50 < e100 and price < e20:
+        b = "SHORT"
+    else:
+        b = "NEUTRAL"
+
+    return {"bias": b, "price": price, "rsi": rv, "atr": av, "vol": vol_ratio}
+
+def analyze(symbol):
+    data = {i: bias(symbol, i) for i in INTERVALS}
+    main = data["15m"]
+
+    if main["bias"] == "NEUTRAL":
+        return None
+
+    direction = main["bias"]
+    confidence = 50
+
+    if data["30m"]["bias"] == direction:
+        confidence += 20
+    if data["1h"]["bias"] == direction:
+        confidence += 20
+
+    if direction == "LONG":
+        if 48 <= main["rsi"] <= 68:
+            confidence += 10
+        else:
+            return None
+    else:
+        if 32 <= main["rsi"] <= 55:
+            confidence += 10
+        else:
+            return None
+
+    if main["vol"] >= 1.05:
+        confidence += 10
+
+    if confidence < 80:
+        return None
+
+    price = main["price"]
+    a = main["atr"]
+
+    if direction == "LONG":
+        side = "BUY"
+        entry1 = round(price - a * 0.15, 4)
+        entry2 = round(price - a * 0.45, 4)
+        sl = round(entry2 - a * 1.2, 4)
+        tps = [round(entry1 + a*x, 4) for x in [0.8, 1.5, 2.3, 3.2, 4.5]]
+    else:
+        side = "SELL"
+        entry1 = round(price + a * 0.15, 4)
+        entry2 = round(price + a * 0.45, 4)
+        sl = round(entry2 + a * 1.2, 4)
+        tps = [round(entry1 - a*x, 4) for x in [0.8, 1.5, 2.3, 3.2, 4.5]]
+
+    return {
+        "symbol": symbol,
+        "direction": direction,
+        "side": side,
+        "price": round(price, 4),
+        "entry1": entry1,
+        "entry2": entry2,
+        "sl": sl,
+        "tp1": tps[0],
+        "tp2": tps[1],
+        "tp3": tps[2],
+        "tp4": tps[3],
+        "tp5": tps[4],
+        "confidence": min(confidence, 97),
+        "rsi": round(main["rsi"], 2),
+        "vol": round(main["vol"], 2)
+    }
+
+def signal_text(t):
+    return f"""
+🐊 CROCCOREBOT SIGNAL
+
+Pair: {t['symbol']}
+Direction: {t['direction']}
+Side: {t['side']}
+
+Entry 1:
+{t['entry1']}
+
+Entry 2:
+{t['entry2']}
+
+SL:
+{t['sl']}
+
+TP1: {t['tp1']}
+TP2: {t['tp2']}
+TP3: {t['tp3']}
+TP4: {t['tp4']}
+TP5: {t['tp5']}
+
+Current Price:
+{t['price']}
+
+Confidence: {t['confidence']}%
+RSI: {t['rsi']}
+Volume: {t['vol']}x
+
+Trade Split:
+Entry 1 = 50%
+Entry 2 = 50%
+
+Confirm:
+/confirm {t['symbol']}
+
+Cancel:
+/cancel
+"""
+
+def menu():
+    return ReplyKeyboardMarkup(
+        [
+            ["📡 Scan", "🏆 Top10"],
+            ["🎯 Sniper", "✅ Confirm"],
+            ["💰 Balance", "📊 Positions"],
+            ["📈 ROI", "🚨 Panic"],
+            ["🤖 Auto ON", "🛑 Auto OFF"],
+            ["⚙️ Status", "🔑 Connect"]
+        ],
+        resize_keyboard=True
+    )
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "🐊 CrocCoreBot\n\n"
+        "Scan → Confirm → Enter → Monitor\n\n"
+        "Commands:\n"
+        "/connect_binance API_KEY API_SECRET\n"
+        "/amount 2\n"
+        "/leverage 10\n"
+        "/max_trades 3\n"
+        "/scan\n"
+        "/top10\n"
+        "/sniper BTCUSDT\n"
+        "/confirm BTCUSDT\n"
+        "/cancel\n"
+        "/open_positions\n"
+        "/roi\n"
+        "/panic",
+        reply_markup=menu()
+    )
+
+async def connect_binance(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if len(context.args) < 2:
+        await update.message.reply_text("Usage:\n/connect_binance API_KEY API_SECRET")
+        return
+    data = load_json(KEYS_FILE, {})
+    data[uid(update)] = {"key": context.args[0], "secret": context.args[1]}
+    save_json(KEYS_FILE, data)
+    await update.message.reply_text("✅ Binance connected. Test with /balance")
+
+async def balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        data = binance_request(uid(update), "GET", "/fapi/v2/balance")
+        usdt = [x for x in data if x["asset"] == "USDT"][0]
+        await update.message.reply_text(f"💰 USDT Balance: {usdt['balance']}\nAvailable: {usdt['availableBalance']}")
+    except Exception as e:
+        await update.message.reply_text(f"❌ {e}")
+
+async def amount(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text("Usage: /amount 2")
+        return
+    s = get_settings(uid(update))
+    s["amount"] = float(context.args[0])
+    save_settings(uid(update), s)
+    await update.message.reply_text(f"✅ Amount set: {s['amount']} USDT")
+
+async def leverage(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text("Usage: /leverage 10")
+        return
+    s = get_settings(uid(update))
+    s["leverage"] = int(context.args[0])
+    save_settings(uid(update), s)
+    await update.message.reply_text(f"✅ Leverage set: {s['leverage']}x")
+
+async def max_trades(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text("Usage: /max_trades 3")
+        return
+    s = get_settings(uid(update))
+    s["max_trades"] = int(context.args[0])
+    save_settings(uid(update), s)
+    await update.message.reply_text(f"✅ Max trades set: {s['max_trades']}")
+
+async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    s = get_settings(uid(update))
+    await update.message.reply_text(
+        f"🐊 CrocCore Status\n\n"
+        f"Amount: {s['amount']} USDT\n"
+        f"Leverage: {s['leverage']}x\n"
+        f"Max Trades: {s['max_trades']}\n"
+        f"Auto Trading: {'ON' if s['auto'] else 'OFF'}"
+    )
+
+async def scan(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("📡 Scanning top coins...")
+    results = []
+    for sym in WATCHLIST:
+        try:
+            r = analyze(sym)
+            if r:
+                results.append(r)
+        except:
+            pass
+        time.sleep(0.05)
+
+    if not results:
+        await update.message.reply_text("❌ No clean setup now.")
+        return
+
+    results.sort(key=lambda x: x["confidence"], reverse=True)
+    trade = results[0]
+    pending = load_json(PENDING_FILE, {})
+    pending[uid(update)] = trade
+    save_json(PENDING_FILE, pending)
+    await update.message.reply_text(signal_text(trade))
+
+async def top10(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("🏆 Ranking...")
+    results = []
+    for sym in WATCHLIST:
+        try:
+            r = analyze(sym)
+            if r:
+                results.append(r)
+        except:
+            pass
+        time.sleep(0.05)
+
+    if not results:
+        await update.message.reply_text("❌ No ranked setups now.")
+        return
+
+    results.sort(key=lambda x: x["confidence"], reverse=True)
+    text = "🏆 TOP SETUPS\n\n"
+    for i, r in enumerate(results[:10], 1):
+        text += f"{i}. {r['symbol']} {r['direction']} | {r['confidence']}% | RSI {r['rsi']} | Vol {r['vol']}x\n"
+    await update.message.reply_text(text)
+
+async def sniper(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text("Usage: /sniper BTCUSDT")
+        return
+    sym = context.args[0].upper()
+    await update.message.reply_text(f"🎯 Checking {sym}...")
+    try:
+        r = analyze(sym)
+    except Exception as e:
+        await update.message.reply_text(f"❌ Error: {e}")
+        return
+    if not r:
+        await update.message.reply_text("❌ No sniper setup now.")
+        return
+    pending = load_json(PENDING_FILE, {})
+    pending[uid(update)] = r
+    save_json(PENDING_FILE, pending)
+    await update.message.reply_text(signal_text(r))
+
+def open_position_count(user):
+    pos = binance_request(user, "GET", "/fapi/v2/positionRisk")
+    return sum(1 for p in pos if float(p["positionAmt"]) != 0)
+
+async def confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = uid(update)
+    pending = load_json(PENDING_FILE, {})
+    if user not in pending:
+        await update.message.reply_text("❌ No pending trade. Use /scan first.")
+        return
+
+    t = pending[user]
+    if context.args and context.args[0].upper() != t["symbol"]:
+        await update.message.reply_text("❌ Symbol mismatch.")
+        return
+
+    s = get_settings(user)
+
+    try:
+        count = open_position_count(user)
+        if count >= int(s["max_trades"]):
+            await update.message.reply_text(f"❌ Max trades reached: {count}/{s['max_trades']}")
+            return
+
+        binance_request(user, "POST", "/fapi/v1/leverage", {
+            "symbol": t["symbol"],
+            "leverage": s["leverage"]
+        })
+
+        half_amount = float(s["amount"]) / 2
+        qty1 = round((half_amount * s["leverage"]) / t["entry1"], 3)
+        qty2 = round((half_amount * s["leverage"]) / t["entry2"], 3)
+
+        order1 = binance_request(user, "POST", "/fapi/v1/order", {
+            "symbol": t["symbol"],
+            "side": t["side"],
+            "type": "MARKET",
+            "quantity": qty1
+        })
+
+        order2 = binance_request(user, "POST", "/fapi/v1/order", {
+            "symbol": t["symbol"],
+            "side": t["side"],
+            "type": "LIMIT",
+            "timeInForce": "GTC",
+            "quantity": qty2,
+            "price": t["entry2"]
+        })
+
+        del pending[user]
+        save_json(PENDING_FILE, pending)
+
+        await update.message.reply_text(
+            f"✅ Trade started\n\n"
+            f"{t['symbol']} {t['side']}\n"
+            f"Entry 1 Market Qty: {qty1}\n"
+            f"Entry 2 Limit Qty: {qty2} @ {t['entry2']}\n\n"
+            f"Monitor with /open_positions and /roi"
+        )
+
+    except Exception as e:
+        await update.message.reply_text(f"❌ Trade failed:\n{e}")
+
+async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    p = load_json(PENDING_FILE, {})
+    p.pop(uid(update), None)
+    save_json(PENDING_FILE, p)
+    await update.message.reply_text("✅ Pending trade cancelled.")
+
+async def auto_on(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    s = get_settings(uid(update))
+    s["auto"] = True
+    save_settings(uid(update), s)
+    await update.message.reply_text("✅ Auto trading ON.")
+
+async def auto_off(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    s = get_settings(uid(update))
+    s["auto"] = False
+    save_settings(uid(update), s)
+    await update.message.reply_text("✅ Auto trading OFF.")
+
+async def open_positions(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        pos = binance_request(uid(update), "GET", "/fapi/v2/positionRisk")
+        text = "📊 Open Positions\n\n"
+        found = False
+        for p in pos:
+            amt = float(p["positionAmt"])
+            if amt != 0:
+                found = True
+                text += f"{p['symbol']} | Amt {amt}\nEntry: {p['entryPrice']}\nMark: {p['markPrice']}\nPnL: {p['unRealizedProfit']}\n\n"
+        await update.message.reply_text(text if found else "No open positions.")
+    except Exception as e:
+        await update.message.reply_text(f"❌ {e}")
+
+async def roi(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        pos = binance_request(uid(update), "GET", "/fapi/v2/positionRisk")
+        text = "📈 ROI\n\n"
+        found = False
+        for p in pos:
+            amt = float(p["positionAmt"])
+            if amt != 0:
+                found = True
+                entry = float(p["entryPrice"])
+                mark = float(p["markPrice"])
+                lev = float(p["leverage"])
+                if amt > 0:
+                    rv = ((mark - entry) / entry) * lev * 100
+                else:
+                    rv = ((entry - mark) / entry) * lev * 100
+                text += f"{p['symbol']} ROI: {round(rv, 2)}%\nPnL: {p['unRealizedProfit']}\n\n"
+        await update.message.reply_text(text if found else "No open positions.")
+    except Exception as e:
+        await update.message.reply_text(f"❌ {e}")
+
+async def panic(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = uid(update)
+    try:
+        s = get_settings(user)
+        s["auto"] = False
+        save_settings(user, s)
+
+        positions = binance_request(user, "GET", "/fapi/v2/positionRisk")
+        closed = 0
+
+        for p in positions:
+            amt = float(p["positionAmt"])
+            if amt == 0:
+                continue
+            side = "SELL" if amt > 0 else "BUY"
+            binance_request(user, "POST", "/fapi/v1/order", {
+                "symbol": p["symbol"],
+                "side": side,
+                "type": "MARKET",
+                "quantity": abs(amt),
+                "reduceOnly": "true"
+            })
+            closed += 1
+
+        await update.message.reply_text(f"🚨 PANIC DONE\nAuto OFF\nPositions closed: {closed}")
+
+    except Exception as e:
+        await update.message.reply_text(f"❌ Panic failed:\n{e}")
+
+async def menu_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    txt = update.message.text
+
+    if txt == "📡 Scan":
+        await scan(update, context)
+    elif txt == "🏆 Top10":
+        await top10(update, context)
+    elif txt == "🎯 Sniper":
+        await update.message.reply_text("Type: /sniper BTCUSDT")
+    elif txt == "✅ Confirm":
+        await update.message.reply_text("Type: /confirm BTCUSDT")
+    elif txt == "💰 Balance":
+        await balance(update, context)
+    elif txt == "📊 Positions":
+        await open_positions(update, context)
+    elif txt == "📈 ROI":
+        await roi(update, context)
+    elif txt == "🚨 Panic":
+        await panic(update, context)
+    elif txt == "🤖 Auto ON":
+        await auto_on(update, context)
+    elif txt == "🛑 Auto OFF":
+        await auto_off(update, context)
+    elif txt == "⚙️ Status":
+        await status(update, context)
+    elif txt == "🔑 Connect":
+        await update.message.reply_text("Type:\n/connect_binance API_KEY API_SECRET")
+
+def main():
+    if not BOT_TOKEN:
+        print("❌ BOT_TOKEN missing")
+        return
+
+    app = ApplicationBuilder().token(BOT_TOKEN).build()
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("connect_binance", connect_binance))
+    app.add_handler(CommandHandler("balance", balance))
+    app.add_handler(CommandHandler("amount", amount))
+    app.add_handler(CommandHandler("leverage", leverage))
+    app.add_handler(CommandHandler("max_trades", max_trades))
+    app.add_handler(CommandHandler("status", status))
+    app.add_handler(CommandHandler("scan", scan))
+    app.add_handler(CommandHandler("top10", top10))
+    app.add_handler(CommandHandler("sniper", sniper))
+    app.add_handler(CommandHandler("confirm", confirm))
+    app.add_handler(CommandHandler("cancel", cancel))
+    app.add_handler(CommandHandler("auto_on", auto_on))
+    app.add_handler(CommandHandler("auto_off", auto_off))
+    app.add_handler(CommandHandler("open_positions", open_positions))
+    app.add_handler(CommandHandler("roi", roi))
+    app.add_handler(CommandHandler("panic", panic))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, menu_text))
+
+    print("✅ CrocCoreBot started")
+    app.run_polling()
+
+if __name__ == "__main__":
+    main()
